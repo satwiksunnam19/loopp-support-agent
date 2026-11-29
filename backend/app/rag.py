@@ -1,0 +1,110 @@
+"""Embedding, indexing and retrieval over the policy docs."""
+import asyncio
+import logging
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+
+from fastembed import TextEmbedding
+from qdrant_client import QdrantClient, models
+
+from .chunking import load_policies
+from .config import settings
+
+log = logging.getLogger("rag")
+
+# bge models are trained with this instruction on the *query* side only.
+QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+
+# Stable namespace so re-ingesting overwrites points instead of duplicating them.
+_NS = uuid.UUID("6f1c2f0e-5b1a-4c5e-9a53-0d6f8c1a7e11")
+
+_embedder: TextEmbedding | None = None
+_qdrant: QdrantClient | None = None
+
+
+@dataclass
+class Hit:
+    score: float
+    doc: str
+    title: str
+    section: str
+    tier: str
+    text: str
+
+
+def embedder() -> TextEmbedding:
+    global _embedder
+    if _embedder is None:
+        _embedder = TextEmbedding(model_name=settings.embedding_model)
+    return _embedder
+
+
+def qdrant() -> QdrantClient:
+    global _qdrant
+    if _qdrant is None:
+        if settings.qdrant_url:
+            _qdrant = QdrantClient(url=settings.qdrant_url, api_key=settings.qdrant_api_key, timeout=20)
+        else:
+            _qdrant = QdrantClient(path=settings.qdrant_local_path)
+    return _qdrant
+
+
+def ingest(recreate: bool = False) -> int:
+    chunks = load_policies(Path(settings.policies_dir))
+    if not chunks:
+        raise RuntimeError(f"No policy files found in {settings.policies_dir}")
+
+    q = qdrant()
+    name = settings.qdrant_collection
+    if recreate and q.collection_exists(name):
+        q.delete_collection(name)
+
+    vectors = [v.tolist() for v in embedder().embed([c.text for c in chunks])]
+
+    if not q.collection_exists(name):
+        q.create_collection(
+            collection_name=name,
+            vectors_config=models.VectorParams(size=len(vectors[0]), distance=models.Distance.COSINE),
+        )
+
+    q.upsert(
+        collection_name=name,
+        points=[
+            models.PointStruct(
+                id=str(uuid.uuid5(_NS, c.chunk_id)),
+                vector=vec,
+                payload={"doc": c.doc, "title": c.title, "section": c.section, "tier": c.tier, "text": c.text},
+            )
+            for c, vec in zip(chunks, vectors)
+        ],
+    )
+    return len(chunks)
+
+
+def ensure_index() -> int:
+    """Index on first boot if the collection is missing or empty. Cheap no-op after that."""
+    q = qdrant()
+    name = settings.qdrant_collection
+    if q.collection_exists(name):
+        count = q.count(name).count
+        if count > 0:
+            return count
+    return ingest()
+
+
+def _search(query: str, k: int) -> list[Hit]:
+    vec = next(iter(embedder().embed([QUERY_PREFIX + query]))).tolist()
+    result = qdrant().query_points(
+        collection_name=settings.qdrant_collection,
+        query=vec,
+        limit=k,
+        with_payload=True,
+    )
+    return [Hit(score=round(p.score, 4), **p.payload) for p in result.points]
+
+
+async def retrieve(query: str, k: int | None = None) -> list[Hit]:
+    # fastembed and qdrant-client are synchronous; keep them off the event loop
+    # so one slow search doesn't stall every other streaming connection.
+    return await asyncio.to_thread(_search, query, k or settings.rag_top_k)

@@ -1,4 +1,8 @@
+from pathlib import Path
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
 
 
 class Settings(BaseSettings):
@@ -12,10 +16,19 @@ class Settings(BaseSettings):
     # Embeddings
     embedding_model: str = "BAAI/bge-small-en-v1.5"
 
-    # Qdrant
+    # Qdrant. Leave QDRANT_URL empty to use an on-disk local index instead.
     qdrant_url: str = ""
     qdrant_api_key: str = ""
     qdrant_collection: str = "support_policies"
+    qdrant_local_path: str = str(BACKEND_DIR / "qdrant_local")
+
+    # RAG
+    policies_dir: str = str(BACKEND_DIR / "data" / "policies")
+    rag_top_k: int = 4
+    # Starting guesses for bge-small cosine scores. Run `python -m app.calibrate`
+    # and set these from your own numbers before trusting them.
+    score_escalate_below: float = 0.45  # under this: out of scope, hand off
+    score_answer_above: float = 0.62    # over this: answer directly; in between: verify first
 
     # Voice
     stt_model: str = "whisper-large-v3-turbo"
