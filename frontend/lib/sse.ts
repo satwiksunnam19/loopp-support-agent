@@ -1,4 +1,27 @@
-export type SSEHandler = (event: string, data: any) => void;
+// The fields the backend's events carry. Each event sets only some of them.
+export interface SSEData {
+  label?: string;
+  text?: string;
+  id?: string;
+  name?: string;
+  ok?: boolean;
+  summary?: string;
+  ms?: number;
+  ticket?: string;
+  kind?: string;
+  reason?: string;
+  step?: string;
+  detail?: string;
+}
+
+export type SSEHandler = (event: string, data: SSEData) => void;
+
+// Carries the HTTP status, so the page can tell "slow down" (429) from "server unreachable".
+export class HttpError extends Error {
+  constructor(public status: number) {
+    super(`Request failed: HTTP ${status}`);
+  }
+}
 
 export async function streamSSE(
   url: string,
@@ -14,7 +37,7 @@ export async function streamSSE(
   });
 
   if (!res.ok || !res.body) {
-    throw new Error(`Request failed: HTTP ${res.status}`);
+    throw new HttpError(res.status);
   }
 
   const reader = res.body.getReader();

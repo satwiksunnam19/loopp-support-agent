@@ -37,6 +37,12 @@ class SessionStore:
                 self._sessions[session_id] = session
             return session
 
+    def peek(self, session_id: str) -> Session | None:
+        """Look a session up without creating it (a GET should never invent state)."""
+        with self._lock:
+            self._evict_expired()
+            return self._sessions.get(session_id)
+
     def append(self, session_id: str, role: str, content: str, source: str = "chat") -> None:
         session = self.get(session_id)
         with self._lock:

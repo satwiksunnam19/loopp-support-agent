@@ -1,7 +1,13 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { streamSSE } from "@/lib/sse";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import ObservabilityDrawer from "@/components/ObservabilityDrawer";
+import VoicePanel from "@/components/VoicePanel";
+import { useVoice } from "@/lib/voice/useVoice";
+import SimulateMenu from "@/components/SimulateMenu";
+import { getSessionId, newSessionId, subscribeSessionId } from "@/lib/session";
+import { HttpError, streamSSE, type SSEData } from "@/lib/sse";
+import type { TraceData, TurnTrace } from "@/lib/trace";
 
 type ToolStep = {
   id: string;
@@ -16,9 +22,35 @@ type Message = {
   content: string;
   steps?: ToolStep[];
   ticket?: string;
+  degraded?: string; // set when the reply is a graceful-failure message
+  source?: "voice"; // spoken turns are tagged; typed ones are the default
+  interrupted?: boolean; // the customer cut this reply off
 };
 
+type SendOpts = { source?: "chat" | "voice"; onEvent?: (event: string, data: SSEData) => void };
+
+type ServerMessage = { role: "user" | "assistant"; content: string; source?: string };
+
+type Customer = { verified: boolean; name?: string | null };
+type SessionData = { messages?: ServerMessage[]; customer?: Customer };
+
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+
+// What the server remembers about a conversation. Never throws: the session view is a convenience,
+// and the chat works without it.
+async function fetchSession(id: string): Promise<SessionData | null> {
+  try {
+    const res = await fetch(`${API_URL}/api/session/${id}`);
+    return res.ok ? ((await res.json()) as SessionData) : null;
+  } catch {
+    return null;
+  }
+}
+
+// fetch() reports a cancelled request as an AbortError. Checked by name so it works across
+// browsers and test environments.
+const isAbort = (err: unknown) =>
+  typeof err === "object" && err !== null && (err as { name?: unknown }).name === "AbortError";
 
 // Mock accounts, one per policy edge case. Shown in the UI so a reviewer can try
 // each scenario without hunting through the README.
@@ -30,26 +62,52 @@ const DEMO_ACCOUNTS = [
 ];
 
 export default function Home() {
-  const [sessionId, setSessionId] = useState("");
+  // Read straight from the external store (sessionStorage), so there is no effect that sets state.
+  // The server render has no browser storage, so it sees "" and the client fills it in.
+  const sessionId = useSyncExternalStore(subscribeSessionId, getSessionId, () => "");
   const [messages, setMessages] = useState<Message[]>([]);
+  const [customer, setCustomer] = useState<Customer>({ verified: false });
   const [input, setInput] = useState("");
   const [status, setStatus] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [traces, setTraces] = useState<TurnTrace[]>([]);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [simulate, setSimulate] = useState("none");
+  const lastUserRef = useRef("");
+  const reqIdRef = useRef(0); // lets a superseded request (an interrupted one) tell it is stale
   const abortRef = useRef<AbortController | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    let id = sessionStorage.getItem("session_id");
-    if (!id) {
-      id = crypto.randomUUID();
-      sessionStorage.setItem("session_id", id);
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, status]);
+
+  // The server is the source of truth for the conversation, so a refresh (or switching to
+  // voice) picks up exactly where it left off. Tool steps aren't stored server-side, so a
+  // restored conversation shows the messages without their checklists.
+  const applySession = useCallback((data: SessionData, restoreMessages: boolean) => {
+    setCustomer(data.customer ?? { verified: false });
+    if (restoreMessages && data.messages?.length) {
+      setMessages(
+        data.messages.map((m) => ({
+          role: m.role,
+          content: m.content,
+          source: m.source === "voice" ? ("voice" as const) : undefined,
+        }))
+      );
     }
-    setSessionId(id);
   }, []);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, status]);
+    if (!sessionId) return;
+    let stale = false; // a newer session replaced this one while the request was in flight
+    void fetchSession(sessionId).then((data) => {
+      if (data && !stale) applySession(data, true);
+    });
+    return () => {
+      stale = true;
+    };
+  }, [sessionId, applySession]);
 
   // All streamed events land on the assistant message currently being built.
   function updateLast(fn: (m: Message) => Message) {
@@ -60,16 +118,16 @@ export default function Home() {
     });
   }
 
-  function handleEvent(event: string, data: any) {
-    if (event === "status") setStatus(data.label);
+  function handleEvent(event: string, data: SSEData) {
+    if (event === "status") setStatus(data.label ?? null);
     else if (event === "token") {
       setStatus(null);
-      updateLast((m) => ({ ...m, content: m.content + data.text }));
+      updateLast((m) => ({ ...m, content: m.content + (data.text ?? "") }));
     } else if (event === "tool_start") {
       setStatus(null);
       updateLast((m) => ({
         ...m,
-        steps: [...(m.steps ?? []), { id: data.id, label: data.label, status: "running" }],
+        steps: [...(m.steps ?? []), { id: data.id ?? "", label: data.label ?? "", status: "running" }],
       }));
     } else if (event === "tool_result") {
       updateLast((m) => ({
@@ -82,16 +140,40 @@ export default function Home() {
       }));
     } else if (event === "escalation") {
       updateLast((m) => ({ ...m, ticket: data.ticket }));
+    } else if (event === "trace") {
+      setTraces((prev) => [
+        ...prev,
+        { ...(data as unknown as TraceData), turn: prev.length + 1, userMessage: lastUserRef.current },
+      ]);
+    } else if (event === "degraded") {
+      // Keep whatever had already streamed, then add the failure message below it.
+      setStatus(null);
+      updateLast((m) => ({
+        ...m,
+        degraded: data.kind,
+        content: m.content ? m.content + "\n\n" : "",
+      }));
     }
   }
 
-  async function send() {
-    const text = input.trim();
-    if (!text || loading || !sessionId) return;
+  async function send(override?: string, opts?: SendOpts): Promise<void> {
+    const text = (override ?? input).trim();
+    const spoken = opts?.source === "voice";
+    if (!text || !sessionId) return;
+    if (loading && !spoken) return;
+    // A spoken message replaces whatever was still streaming: that is what an interruption is.
+    if (spoken) abortRef.current?.abort();
 
-    setInput("");
+    const myId = ++reqIdRef.current;
+    const tag = spoken ? ("voice" as const) : undefined;
+    lastUserRef.current = text;
+    if (!spoken) setInput("");
     setLoading(true);
-    setMessages((m) => [...m, { role: "user", content: text }, { role: "assistant", content: "" }]);
+    setMessages((m) => [
+      ...m,
+      { role: "user", content: text, source: tag },
+      { role: "assistant", content: "", source: tag },
+    ]);
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -99,49 +181,100 @@ export default function Home() {
     try {
       await streamSSE(
         `${API_URL}/api/chat/stream`,
-        { session_id: sessionId, message: text },
-        handleEvent,
+        { session_id: sessionId, message: text, source: spoken ? "voice" : "chat" },
+        (event, data) => {
+          if (reqIdRef.current !== myId) return; // a newer message has taken over
+          handleEvent(event, data);
+          opts?.onEvent?.(event, data);
+        },
         controller.signal
       );
-    } catch (err: any) {
-      if (err.name !== "AbortError") {
-        updateLast((m) => ({
-          ...m,
-          content: m.content || "Something went wrong reaching the server. Please try again.",
-        }));
+    } catch (err: unknown) {
+      if (reqIdRef.current === myId) {
+        if (isAbort(err)) {
+          // Cut off before anything was said: drop the empty bubble instead of leaving a stub.
+          setMessages((all) => {
+            const last = all[all.length - 1];
+            if (!last || last.role !== "assistant") return all;
+            if (!last.content && !last.steps?.length) return all.slice(0, -1);
+            return [...all.slice(0, -1), { ...last, interrupted: true }];
+          });
+        } else if (err instanceof HttpError && err.status === 429) {
+          // Rate limited: the server is fine, the visitor is just going fast.
+          updateLast((m) => ({
+            ...m,
+            degraded: "rate_limited",
+            content: "You're sending messages quickly. Give it a few seconds and try again.",
+          }));
+        } else {
+          // The browser couldn't reach the server at all, so there is no ticket to quote.
+          updateLast((m) => ({
+            ...m,
+            degraded: "network",
+            content:
+              (m.content ? m.content + "\n\n" : "") +
+              "I can't reach the server right now. Check your connection and try again.",
+          }));
+        }
       }
     } finally {
-      setLoading(false);
-      setStatus(null);
-      abortRef.current = null;
+      if (reqIdRef.current === myId) {
+        setLoading(false);
+        setStatus(null);
+        abortRef.current = null;
+        void fetchSession(sessionId).then((data) => data && applySession(data, false)); // refresh the "verified" badge
+      }
     }
+  }
+
+  function retryLast() {
+    const lastUser = [...messages].reverse().find((m) => m.role === "user");
+    if (lastUser) send(lastUser.content);
   }
 
   function stop() {
     abortRef.current?.abort();
   }
 
+  const voice = useVoice({ apiUrl: API_URL, send, stopStream: stop });
+
   // Verified identity lives in the server session, so "new chat" has to clear it
   // there too, not just on screen.
   async function newSession() {
+    voice.stop();
     abortRef.current?.abort();
     if (sessionId) {
       fetch(`${API_URL}/api/session/${sessionId}`, { method: "DELETE" }).catch(() => {});
     }
-    const id = crypto.randomUUID();
-    sessionStorage.setItem("session_id", id);
-    setSessionId(id);
+    newSessionId();
     setMessages([]);
+    setTraces([]);
+    setSimulate("none");
+    setCustomer({ verified: false });
     setStatus(null);
   }
 
   return (
+    <div className={drawerOpen ? "lg:pr-[26rem]" : ""}>
     <main className="mx-auto flex h-screen max-w-3xl flex-col p-4">
       <div className="mb-3 flex items-center justify-between">
-        <h1 className="text-xl font-semibold">Loopp Support</h1>
-        <button onClick={newSession} className="rounded-lg border px-3 py-1 text-xs">
-          New session
-        </button>
+        <div className="flex items-center gap-3">
+          <h1 className="text-xl font-semibold">Loopp Support</h1>
+          {customer.verified && (
+            <span className="rounded-full border border-green-700 px-2 py-0.5 text-xs text-green-500">
+              Verified{customer.name ? `: ${customer.name}` : ""}
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-2">
+          <SimulateMenu apiUrl={API_URL} sessionId={sessionId} value={simulate} onChange={setSimulate} />
+          <button onClick={() => setDrawerOpen((o) => !o)} className="rounded-lg border px-3 py-1 text-xs">
+            Observability{traces.length > 0 ? ` (${traces.length})` : ""}
+          </button>
+          <button onClick={newSession} className="rounded-lg border px-3 py-1 text-xs">
+            New session
+          </button>
+        </div>
       </div>
 
       <details className="mb-3 rounded-lg border px-3 py-2 text-xs">
@@ -175,7 +308,9 @@ export default function Home() {
                 <ul className="mb-1 max-w-[80%] space-y-1 text-xs text-gray-400">
                   {m.steps.map((s) => (
                     <li key={s.id} className="flex items-start gap-2">
-                      <span>{s.status === "running" ? "◌" : s.status === "ok" ? "✓" : "✕"}</span>
+                      <span className={s.status === "failed" ? "text-red-400" : ""}>
+                        {s.status === "running" ? "◌" : s.status === "ok" ? "✓" : "✕"}
+                      </span>
                       <span className={s.status === "running" ? "animate-pulse" : ""}>
                         {s.label}
                         {s.summary ? `: ${s.summary}` : "..."}
@@ -188,14 +323,25 @@ export default function Home() {
               {(m.content || !m.steps?.length) && (
                 <div
                   className={`max-w-[80%] whitespace-pre-wrap rounded-2xl px-4 py-2 text-sm ${
-                    m.role === "user" ? "bg-blue-600 text-white" : "bg-gray-100 text-gray-900"
+                    m.role === "user"
+                      ? "bg-blue-600 text-white"
+                      : m.degraded
+                      ? "border border-amber-500 bg-amber-50 text-gray-900"
+                      : "bg-gray-100 text-gray-900"
                   }`}
                 >
                   {m.content || (loading && isLast ? "…" : "")}
+                  {m.source === "voice" && <span className="ml-2 text-[10px] opacity-60">🎙 voice</span>}
+                  {m.interrupted && <span className="ml-2 text-[10px] italic opacity-60">(interrupted)</span>}
                   {m.ticket && (
-                    <div className="mt-2 text-xs font-medium text-amber-700">Escalated · {m.ticket}</div>
+                    <div className="mt-2 text-xs font-medium text-amber-700">Reference · {m.ticket}</div>
                   )}
                 </div>
+              )}
+              {m.degraded && isLast && !loading && (
+                <button onClick={retryLast} className="mt-1 text-xs underline text-gray-400">
+                  Try again
+                </button>
               )}
             </div>
           );
@@ -203,6 +349,22 @@ export default function Home() {
         {status && <p className="animate-pulse text-xs text-gray-500">{status}</p>}
         <div ref={bottomRef} />
       </div>
+
+      {voice.state !== "off" && (
+        <VoicePanel
+          state={voice.state}
+          analyserRef={voice.analyserRef}
+          error={voice.error}
+          heard={voice.heard}
+          interruptions={voice.interruptions}
+          speakerKind={voice.speakerKind}
+          bargeIn={voice.bargeIn}
+          onBargeInChange={voice.setBargeIn}
+          onInterrupt={voice.interruptNow}
+          onStop={voice.stop}
+        />
+      )}
+      {voice.state === "off" && voice.error && <p className="mt-2 text-xs text-amber-400">{voice.error}</p>}
 
       <div className="mt-4 flex gap-2">
         <input
@@ -212,16 +374,32 @@ export default function Home() {
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && send()}
         />
+        <button
+          onClick={(e) => {
+            e.currentTarget.blur(); // so the Space key can interrupt instead of re-clicking this button
+            if (voice.state === "off") voice.start();
+            else voice.stop();
+          }}
+          disabled={!voice.supported}
+          title={voice.supported ? "Talk instead of typing" : "This browser can't capture audio"}
+          className={`rounded-lg border px-3 py-2 text-sm ${
+            voice.state === "off" ? "" : "border-green-600 text-green-500"
+          } disabled:opacity-40`}
+        >
+          🎙 {voice.state === "off" ? "Voice" : "Voice on"}
+        </button>
         {loading ? (
           <button onClick={stop} className="rounded-lg bg-red-600 px-4 py-2 text-sm text-white">
             Stop
           </button>
         ) : (
-          <button onClick={send} className="rounded-lg bg-blue-600 px-4 py-2 text-sm text-white">
+          <button onClick={() => send()} className="rounded-lg bg-blue-600 px-4 py-2 text-sm text-white">
             Send
           </button>
         )}
       </div>
     </main>
+    <ObservabilityDrawer open={drawerOpen} onClose={() => setDrawerOpen(false)} traces={traces} />
+    </div>
   );
 }

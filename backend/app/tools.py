@@ -27,7 +27,25 @@ DESTRUCTIVE = {"cancel_subscription", "request_refund"}  # these need the PIN ag
 AFFIRM = re.compile(r"\b(yes|yep|yeah|confirm|confirmed|go ahead|do it|proceed|sure|ok|okay)\b", re.I)
 
 # Flip these at runtime (POST /api/debug/failures) to demo failure handling on camera.
-FAILURES: dict[str, str] = {}  # tool name -> "error" | "timeout" | "slow"
+FAILURES: dict[str, str] = {}  # tool name -> "error" | "timeout" | "slow" | "flaky"
+_FLAKY: set[str] = set()       # "flaky" tools that have not failed yet; each fails once
+
+# Tools that are safe to run twice. A write must never be retried blindly: if it timed
+# out, it may already have happened, and a second attempt could refund someone twice.
+IDEMPOTENT = {"verify_identity", "get_subscription_and_contract", "fetch_tier_docs", "propose_action"}
+
+
+def set_failure(tool: str, mode: str) -> dict:
+    FAILURES[tool] = mode
+    if mode == "flaky":
+        _FLAKY.add(tool)
+    return FAILURES
+
+
+def clear_failures() -> dict:
+    FAILURES.clear()
+    _FLAKY.clear()
+    return FAILURES
 
 
 class ToolFailure(Exception):
@@ -272,6 +290,9 @@ async def _invoke(name: str, spec: ToolSpec, ctx: ToolContext, args: dict) -> di
     mode = FAILURES.get(name)
     if mode == "error":
         raise ToolFailure(f"simulated upstream error in {name}")
+    if mode == "flaky" and name in _FLAKY:
+        _FLAKY.discard(name)  # fails this once, so a retry succeeds
+        raise ToolFailure(f"simulated transient error in {name}")
     if mode == "timeout":
         await asyncio.sleep(settings.tool_timeout_s + 5)
     if mode == "slow":
@@ -281,8 +302,25 @@ async def _invoke(name: str, spec: ToolSpec, ctx: ToolContext, args: dict) -> di
     return await spec.func(ctx, **{k: v for k, v in args.items() if k in allowed})
 
 
+async def _attempt(name: str, spec: ToolSpec, ctx: ToolContext, args: dict) -> dict:
+    try:
+        return await asyncio.wait_for(_invoke(name, spec, ctx, args), timeout=settings.tool_timeout_s)
+    except asyncio.TimeoutError:
+        return {"ok": False, "error": "timeout", "retryable": True}
+    except ToolFailure as exc:
+        return {"ok": False, "error": "upstream_error", "detail": str(exc), "retryable": True}
+    except TypeError:
+        return {"ok": False, "error": "bad_arguments"}
+    except Exception:
+        log.exception("Tool %s crashed", name)
+        return {"ok": False, "error": "internal_error"}
+
+
 async def execute_tool(name: str, raw_args: str, ctx: ToolContext) -> tuple[dict, float]:
-    """Run one tool and always return a result dict. A tool never crashes the agent loop."""
+    """Run one tool and always return a result dict. A tool never crashes the agent loop.
+
+    Transient failures on read-only tools are retried; writes are not (see IDEMPOTENT).
+    """
     started = time.perf_counter()
     spec = TOOLS.get(name)
     if spec is None:
@@ -292,16 +330,18 @@ async def execute_tool(name: str, raw_args: str, ctx: ToolContext) -> tuple[dict
     except json.JSONDecodeError:
         return {"ok": False, "error": "bad_arguments"}, 0.0
 
-    try:
-        result = await asyncio.wait_for(_invoke(name, spec, ctx, args), timeout=settings.tool_timeout_s)
-    except asyncio.TimeoutError:
-        result = {"ok": False, "error": "timeout", "retryable": True}
-    except ToolFailure as exc:
-        result = {"ok": False, "error": "upstream_error", "detail": str(exc), "retryable": True}
-    except TypeError:
-        result = {"ok": False, "error": "bad_arguments"}
-    except Exception:
-        log.exception("Tool %s crashed", name)
-        result = {"ok": False, "error": "internal_error"}
+    attempts = 0
+    while True:
+        attempts += 1
+        result = await _attempt(name, spec, ctx, args)
+        retry_ok = name in IDEMPOTENT and attempts <= settings.tool_retries
+        if result.get("ok") or not result.get("retryable") or not retry_ok:
+            break
+        await asyncio.sleep(settings.tool_retry_delay_s)
+
+    if attempts > 1:
+        result["attempts"] = attempts
+    if not result.get("ok") and result.get("retryable") and name not in IDEMPOTENT:
+        result["outcome_unknown"] = True  # the change may or may not have gone through
 
     return result, round((time.perf_counter() - started) * 1000, 1)

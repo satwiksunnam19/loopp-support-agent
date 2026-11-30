@@ -1,11 +1,12 @@
 import asyncio
 import json
 import logging
+import re
 import time
-import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -15,11 +16,16 @@ from .config import settings
 from .grounding import build_system_prompt, decide, usable_hits, verify_answer
 from .llm import LLMUnavailable, stream_completion
 from .memory import store
-from .prompts import SYSTEM_PROMPT
+from .prompts import SYSTEM_PROMPT, VOICE_STYLE
 from .rag import ensure_index, retrieve
+from .responder import DECLINE_FALLBACK, HANDOFF_FALLBACK, compose, compose_unknown
 from .router import route
+from .handoff import classify, degraded_reply, new_ticket
 from .tools import FAILURES
+from .tools import clear_failures as clear_tool_failures
+from .tools import set_failure as set_tool_failure
 from .tracing import Trace
+from .voice import TranscriptionUnavailable, transcribe
 
 log = logging.getLogger("uvicorn.error")
 
@@ -45,20 +51,21 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-FALLBACK_REPLY = (
-    "I'm having trouble reaching my knowledge systems right now. "
-    "Please try again in a moment, or I can connect you with a human agent."
-)
 
-ESCALATION_REPLY = (
-    "I don't want to guess on this one, so I've passed it to a human specialist on our "
-    "support team. Your reference is {ticket}; quote it if you write in. They'll reply by "
-    "email within your plan's response time."
-)
+DECLINE_REPLY = DECLINE_FALLBACK  # the fixed text used only if the model can't write a reply
 
 
 def sse(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+
+def trim_history(history: list[dict], keep: int) -> list[dict]:
+    """The last `keep` messages, starting on a customer message so the model never opens
+    on an assistant turn that lost its question."""
+    recent = history[-keep:]
+    while recent and recent[0]["role"] != "user":
+        recent = recent[1:]
+    return recent
 
 
 def retrieval_query(history: list[dict]) -> str:
@@ -81,7 +88,7 @@ async def run_llm(history, system, trace, sink, *, emit):
                     got_first_token = True
                     # Measured from request start: this is the delay the user feels.
                     ttft = round((time.perf_counter() - trace.started) * 1000, 1)
-                    trace.spans.append({"name": "time_to_first_token", "ms": ttft})
+                    trace.spans.append({"name": "time_to_first_token", "ms": ttft, "t0": 0})
                 sink.append(item["text"])
                 if emit:
                     yield sse("token", {"text": item["text"]})
@@ -97,9 +104,15 @@ async def run_llm(history, system, trace, sink, *, emit):
                 )
 
 
-def escalate(reason: str, top_score: float | None, sink: list[str]) -> list[str]:
-    ticket = "LP-" + uuid.uuid4().hex[:6].upper()
-    text = ESCALATION_REPLY.format(ticket=ticket)
+async def escalate(reason: str, top_score: float | None, sink: list[str], *, kind: str | None = None,
+                   trace=None, message: str = "", history=(), voice: bool = False) -> list[str]:
+    """Open a hand-off. With a `kind` the model words it for this customer's question; without
+    one (the search system itself is down) the fixed text is right, since there is no topic to name."""
+    ticket = new_ticket()
+    if kind:
+        text, _ = await compose(kind, message, list(history), ticket, voice, trace)
+    else:
+        text = HANDOFF_FALLBACK.format(ticket=ticket)
     sink[:] = [text]
     return [
         sse("token", {"text": text}),
@@ -110,11 +123,12 @@ def escalate(reason: str, top_score: float | None, sink: list[str]) -> list[str]
 class ChatRequest(BaseModel):
     session_id: str
     message: str
+    source: str = "chat"  # "chat" or "voice": same session either way, tagged for the history
 
 
 class FailureRequest(BaseModel):
     tool: str
-    mode: str = "error"  # error | timeout | slow
+    mode: str = "error"  # error | timeout | slow | flaky (fails once, then works)
 
 
 @app.get("/health")
@@ -142,22 +156,25 @@ def get_failures():
 
 @app.post("/api/debug/failures")
 def set_failure(req: FailureRequest):
-    FAILURES[req.tool] = req.mode
-    return FAILURES
+    return set_tool_failure(req.tool, req.mode)
 
 
 @app.delete("/api/debug/failures")
 def clear_failures():
-    FAILURES.clear()
-    return FAILURES
+    return clear_tool_failures()
 
 
 @app.post("/api/chat/stream")
 async def chat_stream(req: ChatRequest):
-    async def event_generator():
+    source = "voice" if req.source == "voice" else "chat"
+    voice = source == "voice"
+    # Spoken replies need a different register: short, no lists, nothing visual.
+    persona = SYSTEM_PROMPT + (VOICE_STYLE if voice else "")
+
+    async def turn():
         trace = Trace(model=settings.llm_model)
-        store.append(req.session_id, "user", req.message, source="chat")
-        history = store.history(req.session_id)
+        store.append(req.session_id, "user", req.message, source=source)
+        history = trim_history(store.history(req.session_id), settings.history_for_model)
         state = store.get(req.session_id).customer
         state["turn"] = state.get("turn", 0) + 1
         answer: list[str] = []
@@ -165,17 +182,33 @@ async def chat_stream(req: ChatRequest):
 
         try:
             path = await route(req.message, history, state, trace)
+            offer = state.pop("offered_handoff", None)  # an offer is good for one reply
 
             if path == "smalltalk":
-                trace.spans.append({"name": "route", "ms": 0, "decision": "smalltalk"})
-                trace.prompt_snapshot = [{"role": "system", "content": SYSTEM_PROMPT}, *history]
+                trace.mark("route", decision="smalltalk")
+                trace.prompt_snapshot = [{"role": "system", "content": persona}, *history]
                 yield sse("status", {"step": "thinking", "label": "Thinking..."})
-                async for ev in run_llm(history, SYSTEM_PROMPT, trace, answer, emit=True):
+                async for ev in run_llm(history, persona, trace, answer, emit=True):
                     yield ev
 
+            elif path == "handoff":
+                # The customer asked for a person, or said yes to the offer: now it is a ticket.
+                trace.mark("route", decision="handoff", reason="customer_requested")
+                ticket = new_ticket()
+                text, _ = await compose("handoff", offer or req.message, history, ticket, voice, trace)
+                answer.append(text)
+                yield sse("token", {"text": text})
+                yield sse("escalation", {"ticket": ticket, "reason": "customer_requested"})
+
+            elif path == "decline":
+                trace.mark("route", decision="decline", reason="off_topic")
+                text, _ = await compose("decline", req.message, history, None, voice, trace)
+                answer.append(text)
+                yield sse("token", {"text": text})
+
             elif path == "agent":
-                trace.spans.append({"name": "route", "ms": 0, "decision": "agent"})
-                async for ev in run_agent(state, history, req.message, trace, answer):
+                trace.mark("route", decision="agent")
+                async for ev in run_agent(state, history, req.message, trace, answer, voice=voice):
                     yield ev
 
             else:
@@ -190,15 +223,13 @@ async def chat_stream(req: ChatRequest):
                     log.exception("Retrieval failed")
 
                 if hits is None:
-                    trace.spans.append({"name": "route", "ms": 0, "decision": "escalate", "reason": "retrieval_unavailable"})
-                    for ev in escalate("retrieval_unavailable", None, answer):
+                    trace.mark("route", decision="escalate", reason="retrieval_unavailable")
+                    for ev in await escalate("retrieval_unavailable", None, answer):
                         yield ev
                 else:
                     decision = decide(hits)
                     top = hits[0].score if hits else None
-                    trace.spans.append(
-                        {"name": "route", "ms": 0, "decision": decision.action, "reason": decision.reason, "top_score": top}
-                    )
+                    trace.mark("route", decision=decision.action, reason=decision.reason, top_score=top)
                     used = usable_hits(hits)
                     yield sse(
                         "sources",
@@ -206,10 +237,14 @@ async def chat_stream(req: ChatRequest):
                     )
 
                     if decision.action == "escalate":
-                        for ev in escalate(decision.reason, top, answer):
-                            yield ev
+                        # Nothing in the policies. Say so and offer a person; no ticket unless they say yes.
+                        text, _, offered = await compose_unknown("no_match", req.message, history, voice, trace)
+                        answer.append(text)
+                        yield sse("token", {"text": text})
+                        state["offered_handoff"] = req.message if offered else None
+                        trace.mark("outcome", decision="offer_handoff" if offered else "decline")
                     else:
-                        system = build_system_prompt(SYSTEM_PROMPT, used)
+                        system = build_system_prompt(persona, used)
                         trace.prompt_snapshot = [{"role": "system", "content": system}, *history]
 
                         if decision.action == "answer":
@@ -232,30 +267,61 @@ async def chat_stream(req: ChatRequest):
                             trace.add_usage(usage["prompt_tokens"], usage["completion_tokens"])
 
                             if ok:
+                                # The customer sees nothing until the check passes, so this is
+                                # when the "first token" really arrives for them.
+                                trace.spans.append({"name": "time_to_first_token", "t0": 0,
+                                                    "ms": round((time.perf_counter() - trace.started) * 1000, 1)})
                                 answer.append(draft_text)
                                 yield sse("token", {"text": draft_text})
                             else:
-                                for ev in escalate("failed_verification", top, answer):
-                                    yield ev
+                                text, _, _ = await compose_unknown("unconfirmed", req.message, history, voice, trace)
+                                answer.append(text)
+                                yield sse("token", {"text": text})
+                                state["offered_handoff"] = req.message
+                                trace.mark("outcome", decision="offer_handoff", reason="unconfirmed")
 
-        except LLMUnavailable as exc:
-            answer[:] = [FALLBACK_REPLY]
-            yield sse("token", {"text": FALLBACK_REPLY})
-            yield sse("error", {"kind": "llm_unavailable", "detail": str(exc)})
         except Exception as exc:
-            # Anything unexpected (bad key, unknown model, malformed provider reply)
-            # degrades to the fallback message instead of killing the stream.
-            log.exception("Unhandled error while generating a reply")
-            answer[:] = [FALLBACK_REPLY]
-            yield sse("token", {"text": FALLBACK_REPLY})
-            yield sse("error", {"kind": "internal", "detail": type(exc).__name__})
+            # Whatever broke (rate limit, timeout, bad key, a bug), the customer gets a
+            # specific message, a reference number, and their request is kept. Nothing
+            # unexpected may kill the stream.
+            if isinstance(exc, LLMUnavailable):
+                kind = classify(str(exc))
+            else:
+                kind = "internal"
+                log.exception("Unhandled error while generating a reply")
+            ticket = new_ticket()
+            text = degraded_reply(kind, ticket)
+            answer[:] = [text]
+            yield sse("degraded", {"kind": kind, "ticket": ticket})
+            yield sse("token", {"text": text})
+            yield sse("escalation", {"ticket": ticket, "reason": kind})
 
         # Lets the router keep the next message with the agent if it just asked a question.
         state["agent_asked"] = path == "agent" and "".join(answer).rstrip().endswith("?")
 
-        store.append(req.session_id, "assistant", "".join(answer), source="chat")
+        store.append(req.session_id, "assistant", "".join(answer), source=source)
         yield sse("trace", trace.summary())
         yield sse("done", {})
+
+    partial: list[str] = []
+
+    async def event_generator():
+        finished = False
+        try:
+            async for ev in turn():
+                if ev.startswith("event: token\n"):
+                    partial.append(json.loads(ev.split("data: ", 1)[1])["text"])
+                elif ev.startswith("event: done\n"):
+                    finished = True
+                yield ev
+        except asyncio.CancelledError:
+            # The client hung up mid-reply: the customer talked over the agent, or pressed
+            # Stop. Remember what was actually said, marked as cut off, so the next turn
+            # knows the customer never heard the rest.
+            if partial and not finished:
+                said = "".join(partial).rstrip()
+                store.append(req.session_id, "assistant", f"{said} [the customer interrupted here]", source=source)
+            raise
 
     return StreamingResponse(
         event_generator(),
@@ -266,6 +332,63 @@ async def chat_stream(req: ChatRequest):
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@app.get("/api/voice/config")
+def voice_config():
+    return {"tts": settings.tts_provider, "stt": settings.stt_model}
+
+
+@app.post("/api/voice/transcribe")
+async def voice_transcribe(request: Request):
+    """Body is one WAV utterance. Returns {"text", "raw", "dropped", ...}."""
+    data = await request.body()
+    if not data:
+        return JSONResponse({"error": "empty_audio"}, status_code=400)
+    if len(data) > settings.stt_max_bytes:
+        return JSONResponse({"error": "audio_too_long"}, status_code=413)
+    try:
+        return await transcribe(data)
+    except TranscriptionUnavailable as exc:
+        return JSONResponse({"error": "stt_unavailable", "detail": str(exc)}, status_code=503)
+
+
+class SpeakRequest(BaseModel):
+    text: str
+
+
+@app.post("/api/voice/speak")
+async def voice_speak(req: SpeakRequest):
+    """Optional open-weight TTS. Off by default; the page then uses its built-in voices."""
+    if settings.tts_provider != "groq":
+        return JSONResponse({"error": "tts_disabled"}, status_code=404)
+    from .llm import client
+    try:
+        audio = await client.audio.speech.create(
+            model=settings.tts_model, voice=settings.tts_voice,
+            input=req.text[:200], response_format="wav",  # the model caps input length per request
+        )
+    except Exception as exc:
+        log.warning("TTS failed: %s: %s", type(exc).__name__, str(exc)[:160])
+        return JSONResponse({"error": "tts_unavailable"}, status_code=503)
+    return Response(content=audio.content, media_type="audio/wav")
+
+
+_PIN = re.compile(r"(pin\D{0,12})\d{4}\b", re.I)
+
+
+@app.get("/api/session/{session_id}")
+def get_session(session_id: str):
+    """What the server remembers, so a refreshed page (or the voice mode) can pick up the
+    same conversation. PINs typed in chat are masked on the way out."""
+    session = store.peek(session_id)
+    if session is None:
+        return {"messages": [], "customer": {"verified": False}}
+    return {
+        "messages": [{"role": m["role"], "content": _PIN.sub(r"\1••••", m["content"]), "source": m.get("source", "chat")}
+                     for m in session.messages],
+        "customer": {"verified": bool(session.customer.get("verified")), "name": session.customer.get("name")},
+    }
 
 
 @app.delete("/api/session/{session_id}")

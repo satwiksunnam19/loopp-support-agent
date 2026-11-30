@@ -22,21 +22,32 @@ from .prompts import ROUTER_SYSTEM, ROUTER_USER
 log = logging.getLogger("uvicorn.error")
 
 FEATURES = ("smalltalk", "replying_to_agent", "wants_change", "needs_own_data")
+OPTIONAL_FEATURES = ("off_topic", "wants_human")  # tolerated if the model leaves it out: absent means false
 
 
 def decide_path(data: dict) -> str:
     """The model only describes the message; this is where the decision is made.
 
     Anything personal sends the customer to the account agent, because a generic policy
-    answer to a personal question is worse than asking them to log in. Only a message
-    with none of those signals goes to policy search. Raises KeyError / TypeError on a
-    malformed reply, which the caller treats as "classifier failed".
+    answer to a personal question is worse than asking them to log in. Off-topic messages
+    get a fixed decline. Only a message with none of those signals goes to policy search.
+    Raises KeyError / TypeError on a malformed reply, which the caller treats as
+    "classifier failed".
     """
     f = {name: data[name] for name in FEATURES}
+    f.update({name: data.get(name, False) for name in OPTIONAL_FEATURES})
     if not all(isinstance(v, bool) for v in f.values()):
         raise TypeError("router features must be booleans")
+    # Asking for a person (or accepting the offer of one) is explicit, so it outranks the rest.
+    if f["wants_human"]:
+        return "handoff"
     if f["replying_to_agent"] or f["wants_change"] or f["needs_own_data"]:
         return "agent"
+    # Nothing to do with Loopp: a fixed polite decline, with no model call that could be
+    # talked into writing code. "Loopp question we don't cover" is a different thing and
+    # still goes to policy search, which hands it to a human.
+    if f["off_topic"]:
+        return "decline"
     return "smalltalk" if f["smalltalk"] else "rag"
 
 
@@ -58,12 +69,13 @@ def fallback(state: dict) -> str:
 
 
 async def route(message: str, history: list[dict], state: dict, trace) -> str:
-    """Returns "smalltalk", "agent" or "rag". May clear stale agent state."""
+    """Returns "smalltalk", "agent", "rag", "decline" or "handoff". May clear stale agent state."""
     prompt = ROUTER_USER.format(
         verified="yes" if state.get("verified") else "no",
         agent_asked="yes" if state.get("agent_asked") else "no",
         pending=(state["pending_action"]["action"] if state.get("pending_action") else "none"),
         awaiting="yes" if state.get("awaiting_identity") else "no",
+        offer=(state["offered_handoff"][:100] if state.get("offered_handoff") else "none"),
         recent=_recent(history),
         message=message,
     )
@@ -79,9 +91,11 @@ async def route(message: str, history: list[dict], state: dict, trace) -> str:
                 max_tokens=512,
                 max_attempts=2,
             )
-            trace.add_usage(usage["prompt_tokens"], usage["completion_tokens"])
+            trace.add_usage(usage["prompt_tokens"], usage["completion_tokens"], model=settings.router_model)
             data = json.loads(raw)
             path = decide_path(data)
+            if path == "handoff" and state.get("pending_action"):
+                path = "agent"  # a "yes" to a staged change confirms that change, not a hand-off
             if data.get("abandon_flow") is True:
                 # Found by the live eval: for "never mind" the model correctly said the
                 # customer was dropping the task, but with no other feature set the
@@ -91,7 +105,7 @@ async def route(message: str, history: list[dict], state: dict, trace) -> str:
                 state["pending_action"] = None
                 path = "smalltalk"
             rec.update(source="llm", path=path, reason=str(data.get("reason", ""))[:120],
-                       features=[k for k in FEATURES if data[k]])
+                       features=[k for k in (*FEATURES, *OPTIONAL_FEATURES) if data.get(k)])
         except Exception as exc:
             # Deliberately broad: routing is a convenience, so no failure here (rate limit,
             # bad JSON, a provider rejecting a parameter) may take the chat down with it.

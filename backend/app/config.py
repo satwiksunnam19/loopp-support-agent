@@ -22,6 +22,11 @@ class Settings(BaseSettings):
     qdrant_collection: str = "support_policies"
     qdrant_local_path: str = str(BACKEND_DIR / "qdrant_local")
 
+    # How much of the conversation the model is sent each turn. Storage keeps more (so a
+    # refresh restores everything); the model only needs the recent past, because who the
+    # customer is and what is pending are restated in the system prompt every turn.
+    history_for_model: int = 12
+
     # RAG
     policies_dir: str = str(BACKEND_DIR / "data" / "policies")
     rag_top_k: int = 4
@@ -35,11 +40,21 @@ class Settings(BaseSettings):
     router_reasoning_effort: str = "low"  # set to empty if your provider rejects the field
 
     # Agent / tools
+    tool_retries: int = 1            # extra attempts for read-only tools; writes are never retried
+    tool_retry_delay_s: float = 0.4
+    turn_budget_s: float = 45.0      # whole-turn cap so a slow chain degrades instead of hanging
     tool_timeout_s: float = 4.0   # a hung tool should fail fast, not freeze the stream
     agent_max_steps: int = 6      # hard stop on the reason-act loop
 
     # Voice
     stt_model: str = "whisper-large-v3-turbo"
+    stt_max_bytes: int = 3_000_000   # ~90 s of 16 kHz mono; utterances are far shorter
+    # "browser" speaks with the page's built-in voices (free, works everywhere).
+    # "groq" uses an open-weight TTS model through the same API key (needs the model's
+    # terms accepted in the Groq console).
+    tts_provider: str = "browser"
+    tts_model: str = "canopylabs/orpheus-v1-english"
+    tts_voice: str = "hannah"
 
     # App
     cors_origins: str = "http://localhost:3000"

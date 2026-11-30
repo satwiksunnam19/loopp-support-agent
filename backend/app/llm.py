@@ -90,12 +90,15 @@ async def complete(
     json_mode: bool = False,
     model: str | None = None,
     reasoning_effort: str | None = None,
+    temperature: float = 0,
     max_tokens: int = 1024,  # reasoning models spend tokens thinking before they answer
     max_attempts: int = 3,
 ) -> tuple[str, dict]:
     """Non-streaming call for internal checks (verification). Returns (text, usage).
 
-    Temperature is 0: a checker should give the same verdict for the same input.
+    Temperature defaults to 0: a checker should give the same verdict for the same input.
+    Callers that write prose for a customer raise it, because temperature 0 phrases things
+    the same way every time.
     """
     full_messages = [{"role": "system", "content": system}, *messages]
     kwargs = {"response_format": {"type": "json_object"}} if json_mode else {}
@@ -109,7 +112,7 @@ async def complete(
             resp = await client.chat.completions.create(
                 model=model or settings.llm_model,
                 messages=full_messages,
-                temperature=0,
+                temperature=temperature,
                 max_tokens=max_tokens,
                 **kwargs,
             )

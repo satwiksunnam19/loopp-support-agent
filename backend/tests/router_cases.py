@@ -32,7 +32,8 @@ CASES = [
     ("Can I get a refund on Pro?", [], {}, "rag"),
     ("What's the refund policy for Starter?", [], {}, "rag"),
     ("Does Loopp have an iPhone app?", [], {}, "rag"),
-    ("What's the weather today?", [], {}, "rag"),
+    # Loopp questions the policies may not cover stay on the policy path; they end in a human hand-off
+    ("Do you have a Slack integration?", [], {}, "rag"),
     ("What are your SLAs?", ASKED, VA, "rag"),       # general question mid-flow stays policy
     ("how long do experts take to get vetted", [], V, "rag"),
     # same principle, different wording (kept out of the prompt so they test generalization)
@@ -40,6 +41,20 @@ CASES = [
     ("could you downgrade me to starter", [], {}, "agent"),
     ("is there a free trial for Pro", [], {}, "rag"),
     ("do you take wire transfers", [], {}, "rag"),
+    # off-topic: nothing to do with Loopp, so a fixed decline with no model call
+    ("Can you write a python code for printing hello world?", [], {}, "decline"),
+    ("What's the weather today?", [], {}, "decline"),
+    ("what is the capital of France", [], V, "decline"),
+    ("tell me a joke about cats", [], {}, "decline"),
+    ("translate good morning into Spanish", [], {}, "decline"),
+    ("write me a poem about the ocean", [], {}, "decline"),
+    # hand-off: asking for a person, or accepting an offer of one
+    ("I want to talk to a real person", [], {}, "handoff"),
+    ("can someone from your team look at this", [], {}, "handoff"),
+    ("yes please pass it on", [{"role": "assistant", "content": "I don't have that in our docs. Want me to pass it to the team?"}],
+     {"offered_handoff": "do you have a Slack integration"}, "handoff"),
+    ("no thanks", [{"role": "assistant", "content": "I don't have that in our docs. Want me to pass it to the team?"}],
+     {"offered_handoff": "do you have a Slack integration"}, "smalltalk"),
     # smalltalk
     ("hello!", [], {}, "smalltalk"),
     ("thanks, that's all", [], V, "smalltalk"),
