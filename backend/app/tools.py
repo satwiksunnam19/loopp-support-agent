@@ -26,26 +26,39 @@ MAX_ATTEMPTS = 3
 DESTRUCTIVE = {"cancel_subscription", "request_refund"}  # these need the PIN again
 AFFIRM = re.compile(r"\b(yes|yep|yeah|confirm|confirmed|go ahead|do it|proceed|sure|ok|okay)\b", re.I)
 
-# Flip these at runtime (POST /api/debug/failures) to demo failure handling on camera.
-FAILURES: dict[str, str] = {}  # tool name -> "error" | "timeout" | "slow" | "flaky"
-_FLAKY: set[str] = set()       # "flaky" tools that have not failed yet; each fails once
+# Failure injection for demos. Stored in the session's own state, so a reviewer breaking
+# things in their conversation never affects anyone else's.
+#   a tool name -> "error" | "timeout" | "slow" | "flaky" (fails once, then works)
+#   "llm"       -> "rate_limit" | "timeout" | "unreachable"   (the model is unavailable)
+#   "search"    -> "error"                                    (policy search is down)
+TOOL_MODES = {"error", "timeout", "slow", "flaky"}
+LLM_MODES = {"rate_limit": "RateLimitError", "timeout": "APITimeoutError", "unreachable": "APIConnectionError"}
 
 # Tools that are safe to run twice. A write must never be retried blindly: if it timed
 # out, it may already have happened, and a second attempt could refund someone twice.
 IDEMPOTENT = {"verify_identity", "get_subscription_and_contract", "fetch_tier_docs", "propose_action"}
 
 
-def set_failure(tool: str, mode: str) -> dict:
-    FAILURES[tool] = mode
+def set_failure(state: dict, key: str, mode: str) -> dict:
+    valid = (key == "llm" and mode in LLM_MODES) or (key == "search" and mode == "error") or \
+            (key in ("verify_identity", "get_subscription_and_contract", "fetch_tier_docs",
+                     "propose_action", "execute_action") and mode in TOOL_MODES)
+    if not valid:
+        raise ValueError(f"cannot simulate {mode!r} for {key!r}")
+    state.setdefault("failures", {})[key] = mode
     if mode == "flaky":
-        _FLAKY.add(tool)
-    return FAILURES
+        state.setdefault("_flaky", set()).add(key)
+    return state["failures"]
 
 
-def clear_failures() -> dict:
-    FAILURES.clear()
-    _FLAKY.clear()
-    return FAILURES
+def clear_failures(state: dict) -> dict:
+    state.pop("failures", None)
+    state.pop("_flaky", None)
+    return {}
+
+
+def get_failures(state: dict) -> dict:
+    return dict(state.get("failures", {}))
 
 
 class ToolFailure(Exception):
@@ -287,11 +300,12 @@ TOOL_SCHEMAS = [
 
 
 async def _invoke(name: str, spec: ToolSpec, ctx: ToolContext, args: dict) -> dict:
-    mode = FAILURES.get(name)
+    mode = ctx.state.get("failures", {}).get(name)
     if mode == "error":
         raise ToolFailure(f"simulated upstream error in {name}")
-    if mode == "flaky" and name in _FLAKY:
-        _FLAKY.discard(name)  # fails this once, so a retry succeeds
+    flaky = ctx.state.get("_flaky", set())
+    if mode == "flaky" and name in flaky:
+        flaky.discard(name)  # fails this once, so a retry succeeds
         raise ToolFailure(f"simulated transient error in {name}")
     if mode == "timeout":
         await asyncio.sleep(settings.tool_timeout_s + 5)

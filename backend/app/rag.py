@@ -36,7 +36,7 @@ class Hit:
 def embedder() -> TextEmbedding:
     global _embedder
     if _embedder is None:
-        _embedder = TextEmbedding(model_name=settings.embedding_model)
+        _embedder = TextEmbedding(model_name=settings.embedding_model, cache_dir=settings.embedding_cache_dir or None)
     return _embedder
 
 

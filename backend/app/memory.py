@@ -24,15 +24,20 @@ class SessionStore:
     MAX_MESSAGES = 30  # cap history so prompts don't grow forever
     TTL_SECONDS = 60 * 60 * 6
 
-    def __init__(self) -> None:
+    def __init__(self, max_sessions: int = 2000) -> None:
         self._sessions: dict[str, Session] = {}
         self._lock = Lock()
+        self.max_sessions = max_sessions
 
     def get(self, session_id: str) -> Session:
         with self._lock:
             self._evict_expired()
             session = self._sessions.get(session_id)
             if session is None:
+                # A public endpoint can be handed endless made-up ids; never let that fill memory.
+                while len(self._sessions) >= self.max_sessions:
+                    oldest = min(self._sessions.values(), key=lambda x: x.updated_at)
+                    del self._sessions[oldest.session_id]
                 session = Session(session_id=session_id)
                 self._sessions[session_id] = session
             return session

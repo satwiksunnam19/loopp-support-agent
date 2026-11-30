@@ -56,6 +56,12 @@ class Settings(BaseSettings):
     tts_model: str = "canopylabs/orpheus-v1-english"
     tts_voice: str = "hannah"
 
+    # Public-demo safety
+    rate_limit_per_min: int = 30     # per client IP, on the endpoints that spend model quota
+    max_sessions: int = 2000         # oldest are dropped past this, so random session ids can't fill memory
+    max_message_chars: int = 2000
+    embedding_cache_dir: str = ""    # where the embedding model lives; baked into the Docker image
+
     # App
     cors_origins: str = "http://localhost:3000"
 

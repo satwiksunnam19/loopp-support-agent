@@ -1,0 +1,8 @@
+# Add these lines to your .gitignore if they are not there already
+.env
+.env.local
+backend/qdrant_local/
+**/__pycache__/
+**/.venv/
+frontend/node_modules/
+frontend/.next/

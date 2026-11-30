@@ -36,18 +36,18 @@ async def verified():
 async def test_flaky_read_recovers_on_retry():
     fast_settings()
     s = await verified()
-    tools.set_failure("get_subscription_and_contract", "flaky")
+    tools.set_failure(s, "get_subscription_and_contract", "flaky")
     r, _ = await run_tool("get_subscription_and_contract", {}, s)
-    tools.clear_failures()
+    tools.clear_failures(s)
     assert r["ok"] and r["attempts"] == 2, "one transient failure must not reach the customer"
 
 
 async def test_persistent_read_failure_is_retried_once_then_reported():
     fast_settings()
     s = await verified()
-    tools.set_failure("get_subscription_and_contract", "error")
+    tools.set_failure(s, "get_subscription_and_contract", "error")
     r, _ = await run_tool("get_subscription_and_contract", {}, s)
-    tools.clear_failures()
+    tools.clear_failures(s)
     assert not r["ok"] and r["retryable"] and r["attempts"] == 2
 
 
@@ -64,12 +64,12 @@ async def test_writes_are_never_retried():
     s = await verified()
     s["pending_action"] = {"action": "request_refund", "staged_turn": 0, "needs_pin": True, "details": {}}
     s["turn"] = 2
-    tools.set_failure("execute_action", "timeout")
+    tools.set_failure(s, "execute_action", "timeout")
     try:
         r, _ = await execute_tool("execute_action", json.dumps({"action": "request_refund", "pin": "1111"}),
                                   ToolContext(state=s, user_message="pin 1111"))
     finally:
-        tools.clear_failures()
+        tools.clear_failures(s)
         tools._invoke = real
     assert calls.count("execute_action") == 1, "a timed-out write may have happened; retrying could double-refund"
     assert r["outcome_unknown"] is True and not s.get("completed")
@@ -103,11 +103,11 @@ async def drain(state, msg="x"):
 async def test_dead_tool_opens_a_ticket_and_the_model_gets_it():
     fast_settings()
     s = await verified()
-    tools.set_failure("get_subscription_and_contract", "error")
+    tools.set_failure(s, "get_subscription_and_contract", "error")
     seen = script([call(1, "get_subscription_and_contract")],
                   [{"type": "token", "text": "I couldn't reach your account details."}])
     events, final = await drain(s)
-    tools.clear_failures()
+    tools.clear_failures(s)
     esc = [d for e, d in events if e == "escalation"][0]
     assert esc["reason"] == "tool_failure:get_subscription_and_contract" and esc["ticket"].startswith("LP-")
     tool_msg = json.loads([m for m in seen[1] if m["role"] == "tool"][0]["content"])
@@ -119,10 +119,10 @@ async def test_dead_tool_opens_a_ticket_and_the_model_gets_it():
 async def test_recovered_tool_shows_it_was_retried_but_opens_no_ticket():
     fast_settings()
     s = await verified()
-    tools.set_failure("get_subscription_and_contract", "flaky")
+    tools.set_failure(s, "get_subscription_and_contract", "flaky")
     script([call(1, "get_subscription_and_contract")], [{"type": "token", "text": "You're on Pro."}])
     events, _ = await drain(s)
-    tools.clear_failures()
+    tools.clear_failures(s)
     assert "escalation" not in [e for e, _ in events]
     assert "worked on attempt 2" in [d["summary"] for e, d in events if e == "tool_result"][0]
 

@@ -1,0 +1,12 @@
+.git
+.env
+.env.*
+!.env.example
+frontend
+deploy
+**/node_modules
+**/.venv
+**/__pycache__
+**/*.pyc
+**/qdrant_local
+backend/tests

@@ -5,11 +5,11 @@ import re
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .agent import run_agent
 from .config import settings
@@ -21,9 +21,8 @@ from .rag import ensure_index, retrieve
 from .responder import DECLINE_FALLBACK, HANDOFF_FALLBACK, compose, compose_unknown
 from .router import route
 from .handoff import classify, degraded_reply, new_ticket
-from .tools import FAILURES
-from .tools import clear_failures as clear_tool_failures
-from .tools import set_failure as set_tool_failure
+from .ratelimit import RateLimitMiddleware, SlidingWindowLimiter
+from .tools import LLM_MODES, clear_failures, get_failures, set_failure
 from .tracing import Trace
 from .voice import TranscriptionUnavailable, transcribe
 
@@ -44,6 +43,11 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Loopp Support Agent API", lifespan=lifespan)
 
 app.add_middleware(
+    RateLimitMiddleware,
+    limiter=SlidingWindowLimiter(settings.rate_limit_per_min),
+    paths=("/api/chat/stream", "/api/voice/transcribe", "/api/voice/speak"),
+)
+app.add_middleware(  # added last, so it is the outermost layer: a 429 still carries CORS headers
     CORSMiddleware,
     allow_origins=settings.origins_list,
     allow_credentials=True,
@@ -121,14 +125,15 @@ async def escalate(reason: str, top_score: float | None, sink: list[str], *, kin
 
 
 class ChatRequest(BaseModel):
-    session_id: str
-    message: str
+    session_id: str = Field(pattern=r"^[A-Za-z0-9_-]{3,64}$")
+    message: str = Field(min_length=1, max_length=settings.max_message_chars)
     source: str = "chat"  # "chat" or "voice": same session either way, tagged for the history
 
 
 class FailureRequest(BaseModel):
-    tool: str
-    mode: str = "error"  # error | timeout | slow | flaky (fails once, then works)
+    session_id: str = Field(pattern=r"^[A-Za-z0-9_-]{3,64}$")
+    tool: str   # a tool name, or "llm" / "search"
+    mode: str = "error"  # tools: error | timeout | slow | flaky (fails once, then works); llm: rate_limit | timeout | unreachable
 
 
 @app.get("/health")
@@ -148,20 +153,24 @@ async def search(q: str):
     }
 
 
-# Failure injection for demos. Not auth-protected on purpose; it only breaks mock tools.
+# Failure injection for demos. Per session, so a visitor breaking things in their own
+# conversation never affects anyone else's.
 @app.get("/api/debug/failures")
-def get_failures():
-    return FAILURES
+def read_failures(session_id: str):
+    return get_failures(store.get(session_id).customer)
 
 
 @app.post("/api/debug/failures")
-def set_failure(req: FailureRequest):
-    return set_tool_failure(req.tool, req.mode)
+def add_failure(req: FailureRequest):
+    try:
+        return set_failure(store.get(req.session_id).customer, req.tool, req.mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.delete("/api/debug/failures")
-def clear_failures():
-    return clear_tool_failures()
+def remove_failures(session_id: str):
+    return clear_failures(store.get(session_id).customer)
 
 
 @app.post("/api/chat/stream")
@@ -181,6 +190,9 @@ async def chat_stream(req: ChatRequest):
         path = None
 
         try:
+            simulated = state.get("failures", {})
+            if simulated.get("llm"):  # a demo of the model being down, rate-limited or slow
+                raise LLMUnavailable(LLM_MODES[simulated["llm"]])
             path = await route(req.message, history, state, trace)
             offer = state.pop("offered_handoff", None)  # an offer is good for one reply
 
@@ -217,6 +229,8 @@ async def chat_stream(req: ChatRequest):
                 hits = None
                 try:
                     with trace.span("retrieval") as rec:
+                        if simulated.get("search"):
+                            raise RuntimeError("simulated search outage")
                         hits = await retrieve(retrieval_query(history))
                         rec["top_score"] = hits[0].score if hits else None
                 except Exception:

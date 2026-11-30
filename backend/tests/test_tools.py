@@ -100,15 +100,15 @@ async def test_upgrade_needs_yes_not_pin():
 
 async def test_failure_injection_never_crashes():
     s = await login("priya@acme.test", "1111")
-    tools.FAILURES["get_subscription_and_contract"] = "error"
+    tools.set_failure(s, "get_subscription_and_contract", "error")
     r = await call(s, "x", "get_subscription_and_contract")
     assert r["ok"] is False and r["error"] == "upstream_error"
-    tools.FAILURES["get_subscription_and_contract"] = "timeout"
+    tools.set_failure(s, "get_subscription_and_contract", "timeout")
     from app.config import settings
     settings.tool_timeout_s = 0.2
     r = await call(s, "x", "get_subscription_and_contract")
     assert r["error"] == "timeout"
-    tools.FAILURES.clear()
+    tools.clear_failures(s)
     assert (await call(s, "x", "no_such_tool"))["error"] == "unknown_tool"
 
 
