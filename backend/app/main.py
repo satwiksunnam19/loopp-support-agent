@@ -1,7 +1,6 @@
 import asyncio
 import json
 import logging
-import re
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -11,12 +10,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from .agent import run_agent
 from .config import settings
 from .grounding import build_system_prompt, decide, usable_hits, verify_answer
 from .llm import LLMUnavailable, stream_completion
 from .memory import store
 from .prompts import SYSTEM_PROMPT
 from .rag import ensure_index, retrieve
+from .router import route
+from .tools import FAILURES
 from .tracing import Trace
 
 log = logging.getLogger("uvicorn.error")
@@ -52,14 +54,6 @@ ESCALATION_REPLY = (
     "I don't want to guess on this one, so I've passed it to a human specialist on our "
     "support team. Your reference is {ticket}; quote it if you write in. They'll reply by "
     "email within your plan's response time."
-)
-
-# Greetings and thanks have nothing to retrieve and would score as "out of scope".
-# Step 4 replaces this with a proper intent step; a regex is enough for now.
-SMALLTALK = re.compile(
-    r"^\s*(hi|hello|hey|yo|thanks|thank you|thx|ok|okay|cool|bye|goodbye"
-    r"|good (morning|afternoon|evening)|how are you( doing)?)\b[\s!.?,]*$",
-    re.I,
 )
 
 
@@ -118,6 +112,11 @@ class ChatRequest(BaseModel):
     message: str
 
 
+class FailureRequest(BaseModel):
+    tool: str
+    mode: str = "error"  # error | timeout | slow
+
+
 @app.get("/health")
 def health():
     return {"status": "ok", "model": settings.llm_model}
@@ -135,21 +134,50 @@ async def search(q: str):
     }
 
 
+# Failure injection for demos. Not auth-protected on purpose; it only breaks mock tools.
+@app.get("/api/debug/failures")
+def get_failures():
+    return FAILURES
+
+
+@app.post("/api/debug/failures")
+def set_failure(req: FailureRequest):
+    FAILURES[req.tool] = req.mode
+    return FAILURES
+
+
+@app.delete("/api/debug/failures")
+def clear_failures():
+    FAILURES.clear()
+    return FAILURES
+
+
 @app.post("/api/chat/stream")
 async def chat_stream(req: ChatRequest):
     async def event_generator():
         trace = Trace(model=settings.llm_model)
         store.append(req.session_id, "user", req.message, source="chat")
         history = store.history(req.session_id)
+        state = store.get(req.session_id).customer
+        state["turn"] = state.get("turn", 0) + 1
         answer: list[str] = []
+        path = None
 
         try:
-            if SMALLTALK.match(req.message):
+            path = await route(req.message, history, state, trace)
+
+            if path == "smalltalk":
                 trace.spans.append({"name": "route", "ms": 0, "decision": "smalltalk"})
                 trace.prompt_snapshot = [{"role": "system", "content": SYSTEM_PROMPT}, *history]
                 yield sse("status", {"step": "thinking", "label": "Thinking..."})
                 async for ev in run_llm(history, SYSTEM_PROMPT, trace, answer, emit=True):
                     yield ev
+
+            elif path == "agent":
+                trace.spans.append({"name": "route", "ms": 0, "decision": "agent"})
+                async for ev in run_agent(state, history, req.message, trace, answer):
+                    yield ev
+
             else:
                 yield sse("status", {"step": "retrieval", "label": "Searching our policies..."})
 
@@ -214,6 +242,16 @@ async def chat_stream(req: ChatRequest):
             answer[:] = [FALLBACK_REPLY]
             yield sse("token", {"text": FALLBACK_REPLY})
             yield sse("error", {"kind": "llm_unavailable", "detail": str(exc)})
+        except Exception as exc:
+            # Anything unexpected (bad key, unknown model, malformed provider reply)
+            # degrades to the fallback message instead of killing the stream.
+            log.exception("Unhandled error while generating a reply")
+            answer[:] = [FALLBACK_REPLY]
+            yield sse("token", {"text": FALLBACK_REPLY})
+            yield sse("error", {"kind": "internal", "detail": type(exc).__name__})
+
+        # Lets the router keep the next message with the agent if it just asked a question.
+        state["agent_asked"] = path == "agent" and "".join(answer).rstrip().endswith("?")
 
         store.append(req.session_id, "assistant", "".join(answer), source="chat")
         yield sse("trace", trace.summary())

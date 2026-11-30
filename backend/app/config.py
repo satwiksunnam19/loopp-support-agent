@@ -30,6 +30,14 @@ class Settings(BaseSettings):
     score_escalate_below: float = 0.45  # under this: out of scope, hand off
     score_answer_above: float = 0.62    # over this: answer directly; in between: verify first
 
+    # Intent router: a small, fast model is enough to classify one message.
+    router_model: str = "openai/gpt-oss-20b"
+    router_reasoning_effort: str = "low"  # set to empty if your provider rejects the field
+
+    # Agent / tools
+    tool_timeout_s: float = 4.0   # a hung tool should fail fast, not freeze the stream
+    agent_max_steps: int = 6      # hard stop on the reason-act loop
+
     # Voice
     stt_model: str = "whisper-large-v3-turbo"
 

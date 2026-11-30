@@ -50,6 +50,21 @@ def qdrant() -> QdrantClient:
     return _qdrant
 
 
+def _ensure_tier_index(q: QdrantClient) -> None:
+    """Qdrant Cloud can refuse to filter on a payload field that has no index
+    ("Index required but not found"). Local mode never complained, so this only
+    shows up once you move to a hosted cluster. Creating an index that already
+    exists is harmless, so we do it on every boot."""
+    try:
+        q.create_payload_index(
+            collection_name=settings.qdrant_collection,
+            field_name="tier",
+            field_schema=models.PayloadSchemaType.KEYWORD,
+        )
+    except Exception:
+        log.warning("Could not create the tier payload index; tier-filtered search may fail", exc_info=True)
+
+
 def ingest(recreate: bool = False) -> int:
     chunks = load_policies(Path(settings.policies_dir))
     if not chunks:
@@ -67,6 +82,8 @@ def ingest(recreate: bool = False) -> int:
             collection_name=name,
             vectors_config=models.VectorParams(size=len(vectors[0]), distance=models.Distance.COSINE),
         )
+
+    _ensure_tier_index(q)
 
     q.upsert(
         collection_name=name,
@@ -89,22 +106,27 @@ def ensure_index() -> int:
     if q.collection_exists(name):
         count = q.count(name).count
         if count > 0:
+            _ensure_tier_index(q)
             return count
     return ingest()
 
 
-def _search(query: str, k: int) -> list[Hit]:
+def _search(query: str, k: int, tiers: list[str] | None = None) -> list[Hit]:
     vec = next(iter(embedder().embed([QUERY_PREFIX + query]))).tolist()
+    flt = None
+    if tiers:
+        flt = models.Filter(must=[models.FieldCondition(key="tier", match=models.MatchAny(any=tiers))])
     result = qdrant().query_points(
         collection_name=settings.qdrant_collection,
         query=vec,
+        query_filter=flt,
         limit=k,
         with_payload=True,
     )
     return [Hit(score=round(p.score, 4), **p.payload) for p in result.points]
 
 
-async def retrieve(query: str, k: int | None = None) -> list[Hit]:
+async def retrieve(query: str, k: int | None = None, tiers: list[str] | None = None) -> list[Hit]:
     # fastembed and qdrant-client are synchronous; keep them off the event loop
     # so one slow search doesn't stall every other streaming connection.
-    return await asyncio.to_thread(_search, query, k or settings.rag_top_k)
+    return await asyncio.to_thread(_search, query, k or settings.rag_top_k, tiers)
