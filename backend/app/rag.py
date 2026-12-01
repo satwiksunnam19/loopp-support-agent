@@ -1,6 +1,7 @@
 """Embedding, indexing and retrieval over the policy docs."""
 import asyncio
 import logging
+import threading
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,12 @@ _NS = uuid.UUID("6f1c2f0e-5b1a-4c5e-9a53-0d6f8c1a7e11")
 _embedder: TextEmbedding | None = None
 _qdrant: QdrantClient | None = None
 
+# Requests are served from worker threads. Without these locks, several first requests arriving
+# together each see "not loaded yet" and each load their own ~230 MB copy of the model, which is
+# enough to run a 512 MB host out of memory.
+_init_lock = threading.Lock()
+_embed_lock = threading.Lock()
+
 
 @dataclass
 class Hit:
@@ -36,17 +43,21 @@ class Hit:
 def embedder() -> TextEmbedding:
     global _embedder
     if _embedder is None:
-        _embedder = TextEmbedding(model_name=settings.embedding_model, cache_dir=settings.embedding_cache_dir or None)
+        with _init_lock:
+            if _embedder is None:  # check again: another thread may have finished loading while we waited
+                _embedder = TextEmbedding(model_name=settings.embedding_model, cache_dir=settings.embedding_cache_dir or None)
     return _embedder
 
 
 def qdrant() -> QdrantClient:
     global _qdrant
     if _qdrant is None:
-        if settings.qdrant_url:
-            _qdrant = QdrantClient(url=settings.qdrant_url, api_key=settings.qdrant_api_key, timeout=20)
-        else:
-            _qdrant = QdrantClient(path=settings.qdrant_local_path)
+        with _init_lock:
+            if _qdrant is None:
+                if settings.qdrant_url:
+                    _qdrant = QdrantClient(url=settings.qdrant_url, api_key=settings.qdrant_api_key, timeout=20)
+                else:
+                    _qdrant = QdrantClient(path=settings.qdrant_local_path)
     return _qdrant
 
 
@@ -111,8 +122,15 @@ def ensure_index() -> int:
     return ingest()
 
 
+def embed_query(query: str) -> list[float]:
+    """One embedding at a time. On a small host the CPU can't run them in parallel any faster,
+    and every extra concurrent inference holds its own working memory."""
+    with _embed_lock:
+        return next(iter(embedder().embed([QUERY_PREFIX + query]))).tolist()
+
+
 def _search(query: str, k: int, tiers: list[str] | None = None) -> list[Hit]:
-    vec = next(iter(embedder().embed([QUERY_PREFIX + query]))).tolist()
+    vec = embed_query(query)
     flt = None
     if tiers:
         flt = models.Filter(must=[models.FieldCondition(key="tier", match=models.MatchAny(any=tiers))])

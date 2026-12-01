@@ -168,6 +168,9 @@ async def test_hanging_up_mid_reply_cancels_the_turn_and_keeps_what_was_said():
 
     main.route, main.stream_completion = route, slow_reply
     main.ensure_index = lambda: 0   # the app's startup would otherwise index into the real Qdrant
+
+    async def no_warm_up(): pass    # ...and would otherwise load the real embedding model
+    main.warm_up = no_warm_up
     store.clear("barge")
     port = free_port()
     server = uvicorn.Server(uvicorn.Config(main.app, host="127.0.0.1", port=port, log_level="error"))

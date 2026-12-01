@@ -17,7 +17,7 @@ from .grounding import build_system_prompt, decide, usable_hits, verify_answer
 from .llm import LLMUnavailable, stream_completion
 from .memory import store
 from .prompts import SYSTEM_PROMPT, VOICE_STYLE
-from .rag import ensure_index, retrieve
+from .rag import embed_query, ensure_index, retrieve
 from .sysinfo import memory_mb
 from .responder import DECLINE_FALLBACK, HANDOFF_FALLBACK, compose, compose_unknown
 from .router import route
@@ -30,6 +30,17 @@ from .voice import TranscriptionUnavailable, transcribe
 log = logging.getLogger("uvicorn.error")
 
 
+async def warm_up() -> None:
+    """Load the embedding model now, in the background, instead of on a visitor's first question.
+    The server starts answering /health straight away; a question that arrives while the model is
+    still loading simply waits for the one load that is already under way."""
+    try:
+        await asyncio.to_thread(embed_query, "warm up")
+        log.info("Embedding model ready")
+    except Exception:
+        log.exception("Embedding warm-up failed; the model will load on the first question instead")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Index the policies on first boot so a fresh deploy works with no manual step.
@@ -38,6 +49,7 @@ async def lifespan(app: FastAPI):
         log.info("Policy index ready: %d chunks", count)
     except Exception:
         log.exception("Could not prepare the policy index; policy questions will escalate")
+    app.state.warm_up = asyncio.create_task(warm_up())  # keep a reference so it isn't garbage-collected
     yield
 
 
