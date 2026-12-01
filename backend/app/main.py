@@ -18,6 +18,7 @@ from .llm import LLMUnavailable, stream_completion
 from .memory import store
 from .prompts import SYSTEM_PROMPT, VOICE_STYLE
 from .rag import ensure_index, retrieve
+from .sysinfo import memory_mb
 from .responder import DECLINE_FALLBACK, HANDOFF_FALLBACK, compose, compose_unknown
 from .router import route
 from .handoff import classify, degraded_reply, new_ticket
@@ -138,7 +139,7 @@ class FailureRequest(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "model": settings.llm_model}
+    return {"status": "ok", "model": settings.llm_model, **memory_mb()}
 
 
 @app.get("/api/search")
