@@ -84,20 +84,20 @@ rule allows something for a named plan ("Can I get X on Pro?"), is NOT a change 
 - "needs_own_data": a correct answer depends on THEIR data: their current plan, dates, charges, \
 renewal, contract terms or eligibility. Phrases like "my plan", "my contract", "when do I", \
 "how much will I be charged" point at it. A question about how Loopp works for anyone does not.
-- "wants_human": the customer asks to talk to a person, the support team or a specialist, OR \
+- "wants_human": the customer asks to talk to a person, or asks the support team or a \
+specialist to help with, look into or handle their issue, OR \
 agrees ("yes", "please do", "go ahead") to an offer in the agent's last message to pass their \
 question to the team. Only count a bare "yes" if a hand-off offer is listed in the state \
 below; otherwise it is not this.
+- "about_conversation": they ask about this chat itself: what they just asked, what the agent \
+just said, to repeat, rephrase or summarise something from earlier. It needs no policy lookup \
+and the answer is in the conversation.
 - "off_topic": the message has nothing to do with Loopp: its marketplace, plans, payments, \
 refunds, contracts, experts or the customer's account. Requests for code, trivia, translations, \
 general advice or chat about other subjects are off_topic. A question about Loopp that our \
-policies might simply not cover (for example, whether there is a mobile app) is NOT off_topic.
+policies might simply not cover (for example, whether there is a mobile app) is NOT off_topic. \
+A question about the conversation itself is never off_topic, whatever the earlier topic was.
 - "abandon_flow": true only if they are dropping what they were doing ("never mind").
-- "search_query": the NEW message rewritten as one complete question that makes sense with no \
-conversation around it, used to search our policies. Use the recent messages only to fill in \
-what the message points back to ("what about Pro?" after a question about refunds becomes \
-"What is the refund policy for the Pro plan?"). If the message already stands on its own, copy \
-it unchanged, and never bring in a topic from earlier in the conversation. At most 25 words.
 - "reason": at most 10 words.
 
 Judge what the message needs, not which words it contains. "cancel" and "refund" appear in \
@@ -107,8 +107,8 @@ question). "When is my next invoice?" has needs_own_data true. "Cancel my member
 wants_change true.
 
 Respond with JSON only: {"smalltalk": false, "replying_to_agent": false, "wants_change": false, \
-"needs_own_data": false, "wants_human": false, "off_topic": false, "abandon_flow": false, \
-"search_query": "...", "reason": "..."}"""
+"needs_own_data": false, "wants_human": false, "off_topic": false, "about_conversation": false, \
+"abandon_flow": false, "reason": "..."}"""
 
 ROUTER_USER = """CONVERSATION STATE:
 - Customer verified: {verified}
@@ -118,6 +118,23 @@ ROUTER_USER = """CONVERSATION STATE:
 - Hand-off to the team offered, about: {offer}
 
 RECENT MESSAGES:
+{recent}
+
+NEW MESSAGE:
+{message}"""
+
+
+REWRITE_SYSTEM = """You prepare a search query for a support knowledge base. Rewrite the customer's \
+NEW message as one complete question that makes sense with no conversation around it. Use the \
+recent messages only to fill in what the new message points back to ("what about Pro?" after a \
+question about refunds becomes "What is the refund policy for the Pro plan?"). Keep the subject \
+being discussed (a plan, a feature) when the new message leaves it out. If the message already \
+stands on its own, copy it unchanged, and never bring in a topic from earlier in the conversation. \
+At most 25 words.
+
+Respond with JSON only: {"query": "..."}"""
+
+REWRITE_USER = """RECENT MESSAGES:
 {recent}
 
 NEW MESSAGE:

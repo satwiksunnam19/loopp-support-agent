@@ -20,7 +20,7 @@ from .prompts import SYSTEM_PROMPT, VOICE_STYLE
 from .rag import embed_query, ensure_index, retrieve
 from .sysinfo import memory_mb
 from .responder import DECLINE_FALLBACK, HANDOFF_FALLBACK, compose, compose_unknown
-from .router import route
+from .router import rewrite_query, route
 from .handoff import classify, degraded_reply, new_ticket
 from .ratelimit import RateLimitMiddleware, SlidingWindowLimiter
 from .tools import LLM_MODES, clear_failures, get_failures, set_failure
@@ -86,8 +86,8 @@ def trim_history(history: list[dict], keep: int) -> list[dict]:
 
 
 def retrieval_query(history: list[dict]) -> str:
-    """Fallback for when the router gave no standalone question (it was down, or returned
-    nothing usable). Short follow-ups ("what about Pro?") retrieve badly on their own, so
+    """Fallback for when there is no standalone rewrite (no earlier conversation, or the rewrite
+    failed). Short follow-ups ("what about Pro?") retrieve badly on their own, so
     we prepend the previous user turn. This guess is wrong for a short question on a NEW
     topic, which is why the router's rewrite is preferred."""
     user_turns = [m["content"] for m in history if m["role"] == "user"]
@@ -98,7 +98,7 @@ def retrieval_query(history: list[dict]) -> str:
 
 
 def search_query_for(standalone: str | None, history: list[dict]) -> str:
-    """What to search the policies for: the router's standalone rewrite of the message when
+    """What to search the policies for: the standalone rewrite of the message when
     it gave one, otherwise the word-count heuristic."""
     return standalone or retrieval_query(history)
 
@@ -216,7 +216,6 @@ async def chat_stream(req: ChatRequest):
                 raise LLMUnavailable(LLM_MODES[simulated["llm"]])
             path = await route(req.message, history, state, trace)
             offer = state.pop("offered_handoff", None)  # an offer is good for one reply
-            standalone = state.pop("search_query", None)  # the router's rewrite, good for this reply only
 
             if path == "smalltalk":
                 trace.mark("route", decision="smalltalk")
@@ -248,6 +247,7 @@ async def chat_stream(req: ChatRequest):
             else:
                 yield sse("status", {"step": "retrieval", "label": "Searching our policies..."})
 
+                standalone = await rewrite_query(req.message, history, trace)
                 hits = None
                 try:
                     with trace.span("retrieval") as rec:

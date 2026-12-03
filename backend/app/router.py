@@ -5,8 +5,10 @@ state, because what a message *means* depends on context: "a refund," is an answ
 when the agent just asked what the customer needs, and a stray fragment otherwise.
 Keyword rules can't see that.
 
-The model only describes the message (yes/no features, plus the question rewritten so it
-stands alone for policy search). The decision is made in plain code, in decide_path(). A small model is far more reliable answering narrow
+The model only describes the message (yes/no features). The decision is made in
+plain code, in decide_path(). Rewriting a follow-up into a standalone search question is a
+separate call (rewrite_query): asking one small-model call to classify and rewrite made it
+read login details as "not a question", which the live eval caught. A small model is far more reliable answering narrow
 factual questions than choosing among nuanced labels, and the rule stays testable.
 
 Cost: one small-model call per message (a few hundred ms). If it fails we fall back
@@ -17,12 +19,12 @@ import logging
 
 from .config import settings
 from .llm import complete
-from .prompts import ROUTER_SYSTEM, ROUTER_USER
+from .prompts import REWRITE_SYSTEM, REWRITE_USER, ROUTER_SYSTEM, ROUTER_USER
 
 log = logging.getLogger("uvicorn.error")
 
 FEATURES = ("smalltalk", "replying_to_agent", "wants_change", "needs_own_data")
-OPTIONAL_FEATURES = ("off_topic", "wants_human")  # tolerated if the model leaves it out: absent means false
+OPTIONAL_FEATURES = ("off_topic", "wants_human", "about_conversation")  # tolerated if the model leaves it out: absent means false
 
 
 def decide_path(data: dict) -> str:
@@ -43,6 +45,10 @@ def decide_path(data: dict) -> str:
         return "handoff"
     if f["replying_to_agent"] or f["wants_change"] or f["needs_own_data"]:
         return "agent"
+    # "What did I just ask you?" is answered from the conversation itself: no policy search,
+    # and not a decline. The smalltalk path already carries the history and the persona.
+    if f["about_conversation"]:
+        return "smalltalk"
     # Nothing to do with Loopp: a fixed polite decline, with no model call that could be
     # talked into writing code. "Loopp question we don't cover" is a different thing and
     # still goes to policy search, which hands it to a human.
@@ -89,11 +95,7 @@ def fallback(state: dict) -> str:
 
 
 async def route(message: str, history: list[dict], state: dict, trace) -> str:
-    """Returns "smalltalk", "agent", "rag", "decline" or "handoff". May clear stale agent state.
-
-    Also leaves the standalone search question in state["search_query"] for the caller to
-    pop, the same way an offered hand-off is handed over. Absent means "use your fallback"."""
-    state.pop("search_query", None)
+    """Returns "smalltalk", "agent", "rag", "decline" or "handoff". May clear stale agent state."""
     prompt = ROUTER_USER.format(
         verified="yes" if state.get("verified") else "no",
         agent_asked="yes" if state.get("agent_asked") else "no",
@@ -128,11 +130,7 @@ async def route(message: str, history: list[dict], state: dict, trace) -> str:
                 state["awaiting_identity"] = False
                 state["pending_action"] = None
                 path = "smalltalk"
-            query = clean_query(data.get("search_query"))
-            if query:
-                state["search_query"] = query
             rec.update(source="llm", path=path, reason=str(data.get("reason", ""))[:120],
-                       search_query=query,
                        features=[k for k in (*FEATURES, *OPTIONAL_FEATURES) if data.get(k)])
         except Exception as exc:
             # Deliberately broad: routing is a convenience, so no failure here (rate limit,
@@ -141,3 +139,31 @@ async def route(message: str, history: list[dict], state: dict, trace) -> str:
             rec.update(source="fallback", path=path, error=type(exc).__name__)
             log.warning("Router fell back to state-only routing: %s: %s", type(exc).__name__, str(exc)[:160])
     return path
+
+async def rewrite_query(message: str, history: list[dict], trace) -> str | None:
+    """The new message as a question that stands alone, for policy search. Only called on the
+    policy path, so it never sees login details. With no earlier conversation there is nothing
+    to resolve and no call is made. Returns None on any failure; the caller then falls back to
+    its own heuristic, so a failed rewrite can only make a search slightly worse, never break it."""
+    if len(history) < 2:
+        return None
+    prompt = REWRITE_USER.format(recent=_recent(history), message=message)
+    with trace.span("query_rewrite") as rec:
+        try:
+            raw, usage = await complete(
+                [{"role": "user", "content": prompt}],
+                system=REWRITE_SYSTEM,
+                json_mode=True,
+                model=settings.router_model,
+                reasoning_effort=settings.router_reasoning_effort or None,
+                max_tokens=256,
+                max_attempts=2,
+            )
+            trace.add_usage(usage["prompt_tokens"], usage["completion_tokens"], model=settings.router_model)
+            query = clean_query(json.loads(raw).get("query"))
+            rec.update(query=query)
+            return query
+        except Exception as exc:
+            rec.update(error=type(exc).__name__)
+            log.warning("Query rewrite fell back to the heuristic: %s: %s", type(exc).__name__, str(exc)[:160])
+            return None
