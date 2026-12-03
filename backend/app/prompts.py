@@ -93,6 +93,11 @@ refunds, contracts, experts or the customer's account. Requests for code, trivia
 general advice or chat about other subjects are off_topic. A question about Loopp that our \
 policies might simply not cover (for example, whether there is a mobile app) is NOT off_topic.
 - "abandon_flow": true only if they are dropping what they were doing ("never mind").
+- "search_query": the NEW message rewritten as one complete question that makes sense with no \
+conversation around it, used to search our policies. Use the recent messages only to fill in \
+what the message points back to ("what about Pro?" after a question about refunds becomes \
+"What is the refund policy for the Pro plan?"). If the message already stands on its own, copy \
+it unchanged, and never bring in a topic from earlier in the conversation. At most 25 words.
 - "reason": at most 10 words.
 
 Judge what the message needs, not which words it contains. "cancel" and "refund" appear in \
@@ -102,7 +107,8 @@ question). "When is my next invoice?" has needs_own_data true. "Cancel my member
 wants_change true.
 
 Respond with JSON only: {"smalltalk": false, "replying_to_agent": false, "wants_change": false, \
-"needs_own_data": false, "wants_human": false, "off_topic": false, "abandon_flow": false, "reason": "..."}"""
+"needs_own_data": false, "wants_human": false, "off_topic": false, "abandon_flow": false, \
+"search_query": "...", "reason": "..."}"""
 
 ROUTER_USER = """CONVERSATION STATE:
 - Customer verified: {verified}

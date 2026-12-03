@@ -86,13 +86,21 @@ def trim_history(history: list[dict], keep: int) -> list[dict]:
 
 
 def retrieval_query(history: list[dict]) -> str:
-    """Short follow-ups ("what about Pro?") retrieve badly on their own, so for those
-    we prepend the previous user turn. Long messages are assumed self-contained."""
+    """Fallback for when the router gave no standalone question (it was down, or returned
+    nothing usable). Short follow-ups ("what about Pro?") retrieve badly on their own, so
+    we prepend the previous user turn. This guess is wrong for a short question on a NEW
+    topic, which is why the router's rewrite is preferred."""
     user_turns = [m["content"] for m in history if m["role"] == "user"]
     latest = user_turns[-1]
     if len(latest.split()) < 8 and len(user_turns) > 1:
         return f"{user_turns[-2]} {latest}"
     return latest
+
+
+def search_query_for(standalone: str | None, history: list[dict]) -> str:
+    """What to search the policies for: the router's standalone rewrite of the message when
+    it gave one, otherwise the word-count heuristic."""
+    return standalone or retrieval_query(history)
 
 
 async def run_llm(history, system, trace, sink, *, emit):
@@ -208,6 +216,7 @@ async def chat_stream(req: ChatRequest):
                 raise LLMUnavailable(LLM_MODES[simulated["llm"]])
             path = await route(req.message, history, state, trace)
             offer = state.pop("offered_handoff", None)  # an offer is good for one reply
+            standalone = state.pop("search_query", None)  # the router's rewrite, good for this reply only
 
             if path == "smalltalk":
                 trace.mark("route", decision="smalltalk")
@@ -244,7 +253,9 @@ async def chat_stream(req: ChatRequest):
                     with trace.span("retrieval") as rec:
                         if simulated.get("search"):
                             raise RuntimeError("simulated search outage")
-                        hits = await retrieve(retrieval_query(history))
+                        query = search_query_for(standalone, history)
+                        rec["query"] = query
+                        hits = await retrieve(query)
                         rec["top_score"] = hits[0].score if hits else None
                 except Exception:
                     log.exception("Retrieval failed")
