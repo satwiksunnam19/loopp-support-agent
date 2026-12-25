@@ -2,8 +2,8 @@
 
 A customer-support agent for Loopp (a marketplace for hiring vetted AI experts). It answers policy questions from a RAG index, performs account actions through a tool loop, hands off to a human when it should, and works over text chat and voice with one shared session memory.
 
-- **Live demo:** <PASTE VERCEL URL>  (backend on Render free tier: the first request after idle can take 50 s+ to wake)
-- **Loom walkthrough:** <PASTE LOOM URL>
+- **Live demo:** https://loopp-support-agent-mu.vercel.app/ (backend on Render free tier: the first request after idle can take 50 s+ to wake)
+- **Loom walkthrough:** https://www.loom.com/share/3954c2bae72840d3beb56f7e8496df51 
 - **Stack:** Next.js 16 / React 19 / Tailwind 4 (Vercel), FastAPI + SSE (Render, Docker), Qdrant Cloud, Groq-hosted open models (`gpt-oss-120b`, `gpt-oss-20b`, `whisper-large-v3-turbo`), fastembed BGE-small-en-v1.5.
 
 ## Architecture
